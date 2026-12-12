@@ -131,9 +131,7 @@ The method has two parts: a smarter way to stretch RoPE (**YaRN**), and a simple
 
 ### 4.1 Stretching RoPE with YaRN
 
-Section 2 showed the issue: past 128K tokens, the **slow** pairs reach angles the model has never seen, while the **fast** pairs are fine. YaRN's idea is to treat each pair according to which kind it is: leave fast pairs alone, slow the slow pairs down by a **scale factor** $s$ so long inputs stay inside their familiar arc, and blend smoothly in between.
-
-YaRN decides "fast or slow" by counting how many **full turns** pair $i$ made during the model's original pretraining, which used sequences of length $L$ (8K tokens for Llama 3):
+Past 128K tokens, the **slow** pairs reach unseen angles while the **fast** pairs are fine (Section 2). So YaRN treats each kind differently: fast pairs stay as they are, slow pairs are slowed down by a **scale factor** $s$, and pairs in between get a smooth blend. To decide which is which, it counts how many **full turns** pair $i$ made during original pretraining, on sequences of length $L$ (8K tokens for Llama 3):
 
 ```math
 r_i = \frac{L\,\theta_i}{2\pi}
@@ -143,7 +141,7 @@ r_i = \frac{L\,\theta_i}{2\pi}
 \theta_i' = \gamma_i\,\theta_i + (1 - \gamma_i)\,\frac{\theta_i}{s}
 ```
 
-*In words:* $r_i$ is the number of full turns. The weight $\gamma_i$ is 1 for pairs that turned plenty, 0 for pairs that barely turned, and in between for the rest. The new speed $\theta_i'$ mixes "unchanged" and "slowed by $s$" using that weight. The paper uses $\alpha = 1$ and $\beta = 4$:
+*In words:* $r_i$ counts full turns; the weight $\gamma_i$ is 1 for pairs that turned plenty and 0 for pairs that barely turned; the new speed $\theta_i'$ mixes "unchanged" and "slowed by $s$" by that weight. With the paper's $\alpha = 1$, $\beta = 4$:
 
 | Pair made... | $\gamma_i$ | New speed | Llama-3.1-8B pairs |
 |---|---|---|---|
@@ -153,28 +151,21 @@ r_i = \frac{L\,\theta_i}{2\pi}
 
 ![Slowdown applied to each of Llama's 64 RoPE pairs by Position Interpolation, NTK-aware scaling and YaRN, with s = 128](figures/rope_scaling_comparison.png)
 
-The figure shows why this is the better tradeoff. **Position Interpolation** (gray) slows every pair, blurring the fast pairs that read nearby words. **NTK-aware scaling** (blue) slows the fast pairs less, but still touches all of them. **YaRN** (orange) keeps the fast pairs exactly as trained and fully rescales only the pairs that need it.
+Position Interpolation (gray) slows every pair, blurring the fast pairs that read nearby words. NTK-aware scaling (blue) touches every pair a little. YaRN (orange) leaves the fast pairs exactly as trained.
 
-**One more adjustment: attention temperature.** With millions of tokens competing in the softmax, attention tends to spread too thin. YaRN multiplies the attention scores by a slightly larger constant, $t = (0.1 \ln s + 1)^2$, which is about 2.2 for $s = 128$. This keeps the softmax about as sharp as it was during training.
+**Two last details.** YaRN also multiplies attention scores by a temperature $t = (0.1 \ln s + 1)^2$ (about 2.2 for $s = 128$), which keeps the softmax from spreading too thin over millions of tokens. And the paper's $s$ = 128, 256, 512 for the 1M, 2M, 4M models is simply the target length divided by 8K.
 
-**Choosing $s$.** The paper uses $s$ = 128, 256 and 512 for the 1M, 2M and 4M models, which is exactly the target length divided by Llama's 8K pretraining length. The authors note that models get shaky near their maximum length, so they lean toward a generous $s$.
-
-> **Connection worth noticing:** Llama 3.1 *already* uses this same blending scheme internally, with $s = 8$, as part of how Meta stretched Llama 3 from 8K to 128K. UltraLong turns the same dial up to 128–512 and retrains.
+> **Connection:** Llama 3.1 already uses this same scheme internally with $s = 8$. UltraLong turns the dial up to 128–512 and retrains.
 
 ### 4.2 Preparing the training data
 
-Stage 1 trains on **1B tokens** of ordinary text, reweighted toward long documents: documents shorter than 4K tokens are sampled less and documents longer than 8K are sampled more (following Fu et al., 2024). Documents are then joined end to end to fill each 1M-, 2M- or 4M-token training sequence:
+Stage 1 uses **1B tokens** of ordinary text, reweighted toward long documents (following Fu et al., 2024), joined end to end to fill each 1M-, 2M- or 4M-token sequence:
 
 ```
 [ document A ............ ] <s> [ document B ... ] <s> [ document C ................ ] <s> ...   (up to 4M tokens)
 ```
 
-Two choices matter here:
-
-- **A plain separator (`<s>`) between documents**, not Llama's reserved "begin/end of text" tokens.
-- **No cross-document mask:** every token can attend to every earlier token, even in a different document.
-
-The paper shows that removing the separator hurts every benchmark (Section 6), but doesn't fully explain why. One reasonable reading is that the separator marks a boundary without telling the model "a brand-new text starts here, forget everything before," and full attention gives it practice at looking far back.
+Documents are separated by a plain `<s>` token (not Llama's reserved begin/end-of-text tokens), and **no cross-document mask** is used, so every token can attend to everything before it. Removing the separator hurts every benchmark (Section 6). The paper doesn't say why; a plausible reading is that it marks a boundary without telling the model to forget everything before it.
 
 ### 4.3 The two-stage recipe
 
@@ -188,16 +179,11 @@ The paper shows that removing the separator hurts every benchmark (Section 6), b
 | **Learning rate** | 3 × 10⁻⁵ | 5 × 10⁻⁶ |
 | **Key ingredients** | YaRN, `<s>` separators, full attention | no long-context instruction data at all |
 
-Two details worth knowing:
-
-- **One step, not several.** Stage 1 jumps straight from 128K to the target length rather than going 128K → 512K → 1M, and this works better for the same budget (Section 6).
-- **Fitting a 4M-token sequence on GPUs.** A single sequence this long doesn't fit in one GPU's memory, so it is split across up to 16 GPUs (*context parallelism*), and each layer is also split across 8 GPUs (*tensor parallelism*). The whole pipeline took about **1.25K H100 GPU-hours**.
-
-Notice that Stage 2 uses only short examples, yet the model keeps its long-context ability. Stage 1 does the long-context learning; Stage 2 just restores the "assistant" behavior.
+Stage 1 jumps **straight** to the target length (no 128K → 512K → 1M steps), and Stage 2 needs **no** long examples: Stage 1 does the long-context learning, Stage 2 restores the assistant behavior. A 4M-token sequence doesn't fit on one GPU, so each sequence is split across up to 16 GPUs (*context parallelism*). Total cost: about **1.25K H100 GPU-hours**.
 
 ### 4.4 Pseudocode for the core step
 
-The only change to the transformer is how RoPE computes its rotation speeds, plus the temperature in the attention score. Everything else in attention stays as studied in class.
+Only lines 1–6 and the temperature in line 8 differ from standard RoPE attention.
 
 ```text
 Algorithm: YaRN-scaled RoPE (computed once, used in every attention layer)
@@ -220,9 +206,14 @@ Inside attention, for a query at position m and a key at position n:
 Rotate(x, pos, θ′):  for each pair i, rotate (x_2i, x_2i+1) by angle pos · θ′_i   # Section 1
 ```
 
-A runnable, commented Python version will be in [`code/yarn_rope.py`](code/yarn_rope.py) *(coming in the next step)*.
+A runnable version with the same line numbers is in [`code/yarn_rope.py`](code/yarn_rope.py). It needs only NumPy and prints three quick checks (the 29/6/29 pair split, the slowest pair pulled back to familiar angles, and attention depending only on distance):
 
-> **Using this yourself:** Hugging Face `transformers` supports YaRN through a model's `rope_scaling` config, for example `{"rope_type": "yarn", "factor": 128, "original_max_position_embeddings": 8192, "beta_fast": 4, "beta_slow": 1}`, where `beta_fast`/`beta_slow` play the roles of $\beta$/$\alpha$. The library's implementation differs in small details, and stretching RoPE without Stage 1 training only gets you part of the way.
+```bash
+pip install -r requirements.txt
+python code/yarn_rope.py
+```
+
+> **Using this yourself:** Hugging Face `transformers` supports YaRN via a model's `rope_scaling` config, e.g. `{"rope_type": "yarn", "factor": 128, "original_max_position_embeddings": 8192, "beta_fast": 4, "beta_slow": 1}` ($\beta$ and $\alpha$ here). Without Stage 1 training, though, scaling alone only gets you part of the way.
 
 ## 5. Try it yourself
 
@@ -245,7 +236,9 @@ A runnable, commented Python version will be in [`code/yarn_rope.py`](code/yarn_
 | Path | What's there |
 |---|---|
 | `README.md` | This guide; read top to bottom |
-| `code/` | Documented Python: the figure scripts, and the core YaRN step *(coming soon)* |
+| `code/yarn_rope.py` | Runnable, commented YaRN RoPE attention (matches Section 4.4) |
+| `code/make_*_figure.py` | Scripts that draw every figure in `figures/` |
+| `requirements.txt` | Python packages needed: NumPy and Matplotlib |
 | `docs/` | The interactive explorer, served by GitHub Pages *(coming soon)* |
 | `figures/` | Diagrams and charts used in this README |
 
