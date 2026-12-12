@@ -71,11 +71,59 @@ For Llama-3.1-8B (128-dimensional attention heads, base $b = 500{,}000$), the fa
 
 ## 2. The problem: why models break past their training length
 
-> **Planned:** Llama-3.1-8B is trained up to 128K tokens. Beyond that, RoPE's slow-rotating dimensions reach angles the model never saw, and quality falls off. Then a quick tour of earlier fixes: Position Interpolation, NTK-aware scaling, and the long-context models ProLong and Gradient, with what each cost (training tokens, lost general ability).
+Our starting model, **Llama-3.1-8B-Instruct**, was trained to handle up to **128K tokens** (roughly a 300-page book). Feed it more and quality drops fast. On the RULER long-context benchmark it averages **88.3** on inputs under 128K, but only **61.3** once inputs go up to 1M tokens. In a simple "find the hidden number" test, it starts missing even inside its own 128K limit.
+
+### Why it breaks: angles the model has never seen
+
+Go back to the clock hands from Section 1:
+
+![A fast RoPE pair has seen every angle during training; a slow pair only swept a small arc, and a longer input pushes it into unseen angles](figures/rope_unseen_angles.png)
+
+- **Fast pairs** already went around their circle many times during training. A longer input can't show them anything new.
+- **Slow pairs** only swept a small arc in 128K tokens. A 1M-token input pushes them about **8× further**, into angles the attention weights were never trained on. The query–key dot products come out in unfamiliar patterns, and attention stops working reliably at long distances.
+
+So the fix has to deal with the **slow pairs** without breaking the fast ones, which the model relies on to read nearby words.
+
+### What earlier work tried
+
+The common approach is to **change RoPE's speeds** so that long inputs land back inside the arc the model knows, then train a bit more so the model adapts. Three ways to do that:
+
+| Method | Idea | Weak spot |
+|---|---|---|
+| **Position Interpolation** (Chen et al., 2023) | Slow down **every** pair by the same factor $s$ (use position $m/s$ instead of $m$). | Also squeezes the fast pairs, so neighboring tokens look more alike. |
+| **NTK-aware scaling** (bloc97, 2023) | Raise the base $b$. This slows the slow pairs a lot and the fast pairs only a little. | One knob for all pairs; can't fully separate "leave alone" from "squeeze." |
+| **YaRN** (Peng et al., 2023) | Treat pairs individually: leave fast pairs alone, squeeze slow pairs, blend in between. | Fewer people had tested it at millions of tokens. |
+
+*(Other approaches change attention itself, for example by only attending to nearby tokens, or retrieve pieces of the input. This paper keeps **full, exact attention** and only changes the positional encoding.)*
+
+Before this paper, the main open long-context models built on Llama used NTK-aware scaling, and each paid a price:
+
+| Model | Context | Extra training | The cost |
+|---|---|---|---|
+| **ProLong** (Gao et al., 2024) | 512K | 2 rounds of continued pretraining, **41B tokens**, plus fine-tuning | Expensive; general-skill average falls from 61.5 to **40.8** |
+| **Gradient** (Pekelis et al., 2024) | 1M | **4 rounds** of continued pretraining (1.4B tokens), plus fine-tuning | General-skill average falls to **37.4**; good on synthetic tests, weak on real long documents |
+
+*General-skill average = mean of MMLU, MMLU-Pro, MATH, GSM-8K and HumanEval, from the paper's Table 2. Base Llama-3.1 scores 61.5.*
+
+**The gap:** no open recipe was **cheap**, reached **millions of tokens**, and **kept the model's everyday skills** all at once.
 
 ## 3. What this paper adds
 
-> **Planned:** The contribution in 3–4 bullets: a cheap two-stage recipe (about 1B training tokens and 1.25K GPU-hours) that reaches 1M, 2M and 4M tokens while keeping short-context skills.
+The architecture doesn't change at all: UltraLong-8B is still the same 8-billion-parameter Llama transformer. What's new is the **training recipe**:
+
+- **A two-stage recipe.** Stage 1 trains on **1B tokens** of long documents, directly at the target length (1M, 2M or 4M tokens), using YaRN to stretch RoPE. Stage 2 fine-tunes on about **100K short instruction examples** (all under 8K tokens), which takes about 30 minutes.
+- **Two simple design choices, each tested by removing it:** a special separator token between joined documents, and YaRN instead of NTK-aware scaling.
+- **One step beats several:** jumping straight to the target length works better than extending in stages, for the same training budget.
+- **Cheap:** about **1.25K GPU-hours** in total, which the authors report as roughly 40× less than ProLong.
+
+**The result in one table** (base model vs the 1M-token version):
+
+| | Long context: RULER, inputs up to 1M | General skills: average of 5 benchmarks |
+|---|---|---|
+| Llama-3.1-8B-Instruct (start) | 61.3 | 61.5 |
+| **UltraLong-8B-1M-Instruct** | **79.1** | **62.5** |
+
+Long-context ability goes up sharply and everyday skills hold steady. The 2M and 4M versions follow the same pattern (Section 6), and all model weights are publicly released.
 
 ## 4. How it works
 
@@ -116,7 +164,7 @@ For Llama-3.1-8B (128-dimensional attention heads, base $b = 500{,}000$), the fa
 | Path | What's there |
 |---|---|
 | `README.md` | This guide; read top to bottom |
-| `code/` | Documented Python: the figure scripts for Section 1, and the core YaRN step *(coming soon)* |
+| `code/` | Documented Python: the figure scripts for Sections 1–2, and the core YaRN step *(coming soon)* |
 | `docs/` | The interactive explorer, served by GitHub Pages *(coming soon)* |
 | `figures/` | Diagrams and charts used in this README |
 
