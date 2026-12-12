@@ -1,7 +1,7 @@
 """
 yarn_rope.py: YaRN-scaled RoPE attention, as used to train UltraLong-8B.
 
-This file is the runnable version of the pseudocode in README Section 4.4.
+This file is the runnable version of the pseudocode in README Section 4.3.
 Comments like "# [line 3]" point to the matching pseudocode line.
 
 Only NumPy is needed. Run it to see three quick checks:

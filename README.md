@@ -1,10 +1,13 @@
 # From 128K to 4M Tokens: How UltraLong-8B Stretches an LLM's Context
 
-Learn how UltraLong-8B extends LLM context from 128K to 4M tokens, with an interactive RoPE/YaRN explorer.
+A standalone guide to *From 128K to 4M: Efficient Training of Ultra-Long Context Large Language Models* (Xu et al., Findings of ACL 2026), written for readers who know the transformer basics.
 
 **Quick links:** [Interactive explorer](https://kennypra.github.io/ultralong-context-explained/) · [Video presentation](#) *(coming soon)* · [Paper](https://aclanthology.org/2026.findings-acl.640/)
 
-> **Planned (TL;DR):** 3 bullets a reader can take away in 30 seconds: what changed, how it works, why it matters.
+> **TL;DR**
+> - **What changed:** an 8B Llama model goes from a 128K to a **1M, 2M or 4M-token** context with only ~1B training tokens and ~1.25K GPU-hours, without changing the architecture.
+> - **How:** stretch RoPE with **YaRN** (leave fast-rotating pairs alone, slow down the slow ones), train once at the target length on joined long documents, then briefly instruction-tune on short data.
+> - **Why it matters:** the best long-context scores among open Llama-based models, with everyday skills kept at the base model's level. The catch: the 2M–4M claims rest on synthetic tests, and running a 4M-token prompt needs huge memory.
 
 ---
 
@@ -16,7 +19,7 @@ Learn how UltraLong-8B extends LLM context from 128K to 4M tokens, with an inter
 4. [How it works](#4-how-it-works)
 5. [Try it yourself](#5-try-it-yourself)
 6. [Results](#6-results)
-7. [Critique and open questions](#7-critique-and-open-questions)
+7. [Critique and where it leads](#7-critique-and-where-it-leads)
 8. [A question to think about](#8-a-question-to-think-about)
 9. [What's in this repo](#9-whats-in-this-repo)
 10. [References](#10-references)
@@ -25,21 +28,15 @@ Learn how UltraLong-8B extends LLM context from 128K to 4M tokens, with an inter
 
 ## 1. Background: how a transformer knows word order
 
-This paper changes one component of the transformer: **the positional encoding**. Everything else (attention, feed-forward layers, the overall architecture) stays exactly as we studied in class; the authors only change how position is encoded and then continue training the model. So a quick refresher on RoPE first.
+This paper changes only one transformer component: **the positional encoding**. Attention, feed-forward layers and the rest of the architecture stay as studied in class. We start with a quick RoPE refresher.
 
-### Attention alone ignores order
+**Attention alone ignores order.** Attention scores token pairs with a dot product $q \cdot k$, and nothing in it says which token came first: "dog bites man" and "man bites dog" look alike. Position has to be added.
 
-Self-attention scores every pair of tokens with a dot product between a query and a key, $q \cdot k$. Nothing in that formula says which token came first: shuffle the input and the outputs get shuffled the same way. "Dog bites man" and "man bites dog" would look alike. Position has to be added from outside.
-
-### Where RoPE fits in attention
-
-RoPE (Rotary Position Embedding) adds position **inside** attention, right after the query and key projections. The values are left untouched.
+**RoPE adds it inside attention**, right after the query and key projections. Values are left untouched.
 
 ![Where RoPE sits in one attention head: the query and key are rotated by position before their dot product; the value is not rotated](figures/rope_in_attention.png)
 
-### How the rotation works
-
-RoPE splits each $d$-dimensional query and key into $d/2$ **pairs** of numbers and treats each pair as a 2D arrow. For a token at position $m$, pair $i$ is rotated by the angle $m\,\theta_i$:
+**How the rotation works.** RoPE splits each $d$-dimensional query and key into $d/2$ **pairs** and treats each pair as a 2D arrow. At position $m$, pair $i$ is rotated by the angle $m\,\theta_i$:
 
 ```math
 \begin{pmatrix} x_1' \\ x_2' \end{pmatrix}
@@ -50,80 +47,47 @@ RoPE splits each $d$-dimensional query and key into $d/2$ **pairs** of numbers a
 \theta_i = b^{-2i/d}
 ```
 
-*In words:* each pair turns like a clock hand. The further along the token is ($m$), the more it turns. Each pair has its own speed $\theta_i$, set by a constant $b$ called the **base**.
-
-The useful property: if the query is at position $m$ and the key is at position $n$, their dot product only depends on the angle **between** them, $(m-n)\,\theta_i$. So attention ends up seeing **how far apart** two tokens are, not their absolute positions.
-
-### Fast hands and slow hands
+*In words:* each pair turns like a clock hand, a bit more for each later position, at its own speed $\theta_i$ (set by a constant $b$, the **base**). The key property: the dot product of a query at position $m$ and a key at position $n$ depends only on $(m-n)\,\theta_i$, so attention sees **how far apart** tokens are.
 
 ![Three RoPE dimension pairs rotating at different speeds over token positions 0 to 7](figures/rope_clocks.png)
 
-Because $\theta_i$ shrinks as $i$ grows, the pairs range from very fast to very slow:
+**Fast hands and slow hands.** Fast pairs (left) tell neighboring tokens apart but wrap around quickly. Slow pairs (right) barely move between neighbors and carry the "near or far?" signal. In Llama-3.1-8B (head size 128, base 500,000) the fastest pair turns once every ~6 tokens; the slowest needs ~2.5 million tokens for one turn.\*
 
-- **Fast pairs** (left) turn a lot from one token to the next. They tell neighboring tokens apart, but they wrap around quickly, so on their own they can't tell 10 tokens from 10,000.
-- **Slow pairs** (right) barely move between neighbors. They change only over long distances, so they carry the "near or far?" information.
-
-For Llama-3.1-8B (128-dimensional attention heads, base $b = 500{,}000$), the fastest pair completes a full turn every **~6 tokens**, while the slowest needs about **2.5 million tokens** for one turn.\*
-
-**Why this matters for the paper:** a model trained on sequences up to 128K tokens has only ever seen its slow hands turn through a small part of their circle. Section 2 shows what goes wrong when we feed it a longer input.
-
-<sub>\* Before Llama 3.1's own built-in frequency adjustment, which stretches the slowest pairs further. The figure above uses made-up speeds chosen to be easy to see. Both figures in this section are generated by scripts in [`code/`](code/).</sub>
+<sub>\* Before Llama 3.1's own built-in frequency adjustment. The figure uses made-up speeds that are easy to see. Every figure in this README is drawn by a script in [`code/`](code/).</sub>
 
 ## 2. The problem: why models break past their training length
 
-Our starting model, **Llama-3.1-8B-Instruct**, was trained to handle up to **128K tokens** (roughly a 300-page book). Feed it more and quality drops fast. On the RULER long-context benchmark it averages **88.3** on inputs under 128K, but only **61.3** once inputs go up to 1M tokens. In a simple "find the hidden number" test, it starts missing even inside its own 128K limit.
-
-### Why it breaks: angles the model has never seen
-
-Go back to the clock hands from Section 1:
+**Llama-3.1-8B-Instruct** handles up to **128K tokens** (about a 300-page book). Past that it falls apart: its RULER long-context score drops from **88.3** (inputs under 128K) to **61.3** (inputs up to 1M).
 
 ![A fast RoPE pair has seen every angle during training; a slow pair only swept a small arc, and a longer input pushes it into unseen angles](figures/rope_unseen_angles.png)
 
-- **Fast pairs** already went around their circle many times during training. A longer input can't show them anything new.
-- **Slow pairs** only swept a small arc in 128K tokens. A 1M-token input pushes them about **8× further**, into angles the attention weights were never trained on. The query–key dot products come out in unfamiliar patterns, and attention stops working reliably at long distances.
+**Why:** fast pairs already went around their circle many times during training, so longer inputs show them nothing new. Slow pairs only swept a small arc, and a 1M-token input pushes them **~8× further**, into angles the attention weights were never trained on. The fix must handle the **slow** pairs without disturbing the **fast** ones the model uses to read nearby words.
 
-So the fix has to deal with the **slow pairs** without breaking the fast ones, which the model relies on to read nearby words.
-
-### What earlier work tried
-
-The common approach is to **change RoPE's speeds** so that long inputs land back inside the arc the model knows, then train a bit more so the model adapts. Three ways to do that:
+**What earlier work tried:** change RoPE's speeds so long inputs land back in familiar territory, then train a bit more.
 
 | Method | Idea | Weak spot |
 |---|---|---|
-| **Position Interpolation** (Chen et al., 2023) | Slow down **every** pair by the same factor $s$ (use position $m/s$ instead of $m$). | Also squeezes the fast pairs, so neighboring tokens look more alike. |
-| **NTK-aware scaling** (bloc97, 2023) | Raise the base $b$. This slows the slow pairs a lot and the fast pairs only a little. | One knob for all pairs; can't fully separate "leave alone" from "squeeze." |
-| **YaRN** (Peng et al., 2023) | Treat pairs individually: leave fast pairs alone, squeeze slow pairs, blend in between. | Fewer people had tested it at millions of tokens. |
+| **Position Interpolation** (Chen et al., 2023) | Slow **every** pair by a factor $s$ | Also squeezes fast pairs, blurring nearby tokens |
+| **NTK-aware scaling** (bloc97, 2023) | Raise the base $b$: slow pairs slowed a lot, fast pairs a little | One knob for all pairs |
+| **YaRN** (Peng et al., 2023) | Per pair: keep fast, slow down slow, blend in between | Little tested at millions of tokens |
 
-*(Other approaches change attention itself, for example by only attending to nearby tokens, or retrieve pieces of the input. This paper keeps **full, exact attention** and only changes the positional encoding.)*
+The leading open Llama-based long-context models used NTK-aware scaling and paid for it. **ProLong** (512K) needed **41B** training tokens; **Gradient** (1M) needed four training rounds. Both saw their general-skill average (MMLU, MMLU-Pro, MATH, GSM-8K, HumanEval) fall from the base model's 61.5 to about **40.8** and **37.4**.
 
-Before this paper, the main open long-context models built on Llama used NTK-aware scaling, and each paid a price:
-
-| Model | Context | Extra training | The cost |
-|---|---|---|---|
-| **ProLong** (Gao et al., 2024) | 512K | 2 rounds of continued pretraining, **41B tokens**, plus fine-tuning | Expensive; general-skill average falls from 61.5 to **40.8** |
-| **Gradient** (Pekelis et al., 2024) | 1M | **4 rounds** of continued pretraining (1.4B tokens), plus fine-tuning | General-skill average falls to **37.4**; good on synthetic tests, weak on real long documents |
-
-*General-skill average = mean of MMLU, MMLU-Pro, MATH, GSM-8K and HumanEval, from the paper's Table 2. Base Llama-3.1 scores 61.5.*
-
-**The gap:** no open recipe was **cheap**, reached **millions of tokens**, and **kept the model's everyday skills** all at once.
+**The gap:** no open recipe was cheap, reached millions of tokens, *and* kept everyday skills.
 
 ## 3. What this paper adds
 
-The architecture doesn't change at all: UltraLong-8B is still the same 8-billion-parameter Llama transformer. What's new is the **training recipe**:
+Same 8B Llama architecture, new **training recipe**:
 
-- **A two-stage recipe.** Stage 1 trains on **1B tokens** of long documents, directly at the target length (1M, 2M or 4M tokens), using YaRN to stretch RoPE. Stage 2 fine-tunes on about **100K short instruction examples** (all under 8K tokens), which takes about 30 minutes.
-- **Two simple design choices, each tested by removing it:** a special separator token between joined documents, and YaRN instead of NTK-aware scaling.
-- **One step beats several:** jumping straight to the target length works better than extending in stages, for the same training budget.
-- **Cheap:** about **1.25K GPU-hours** in total, which the authors report as roughly 40× less than ProLong.
+- **Two stages:** continued pretraining on **1B tokens** directly at 1M/2M/4M with YaRN, then ~30 minutes of instruction tuning on **short** data only.
+- **Two simple choices,** each tested by removing it: a separator token between joined documents, and YaRN instead of NTK-aware scaling.
+- **One step beats several:** jumping straight to the target length beats extending in stages, for the same budget.
+- **Cheap:** ~**1.25K GPU-hours**, about 40× less than ProLong by the authors' count.
 
-**The result in one table** (base model vs the 1M-token version):
-
-| | Long context: RULER, inputs up to 1M | General skills: average of 5 benchmarks |
+| | RULER, inputs up to 1M | General-skill average |
 |---|---|---|
 | Llama-3.1-8B-Instruct (start) | 61.3 | 61.5 |
 | **UltraLong-8B-1M-Instruct** | **79.1** | **62.5** |
-
-Long-context ability goes up sharply and everyday skills hold steady. The 2M and 4M versions follow the same pattern (Section 6), and all model weights are publicly released.
 
 ## 4. How it works
 
@@ -131,7 +95,7 @@ The method has two parts: a smarter way to stretch RoPE (**YaRN**), and a simple
 
 ### 4.1 Stretching RoPE with YaRN
 
-Past 128K tokens, the **slow** pairs reach unseen angles while the **fast** pairs are fine (Section 2). So YaRN treats each kind differently: fast pairs stay as they are, slow pairs are slowed down by a **scale factor** $s$, and pairs in between get a smooth blend. To decide which is which, it counts how many **full turns** pair $i$ made during original pretraining, on sequences of length $L$ (8K tokens for Llama 3):
+YaRN treats each pair by type: fast pairs stay as they are, slow pairs are slowed by a **scale factor** $s$, and pairs in between are blended. It decides the type by counting how many **full turns** pair $i$ made during original pretraining on sequences of length $L$ (8K for Llama 3):
 
 ```math
 r_i = \frac{L\,\theta_i}{2\pi}
@@ -141,7 +105,7 @@ r_i = \frac{L\,\theta_i}{2\pi}
 \theta_i' = \gamma_i\,\theta_i + (1 - \gamma_i)\,\frac{\theta_i}{s}
 ```
 
-*In words:* $r_i$ counts full turns; the weight $\gamma_i$ is 1 for pairs that turned plenty and 0 for pairs that barely turned; the new speed $\theta_i'$ mixes "unchanged" and "slowed by $s$" by that weight. With the paper's $\alpha = 1$, $\beta = 4$:
+*In words:* $r_i$ counts full turns; $\gamma_i$ is 1 for pairs that turned plenty and 0 for pairs that barely turned; the new speed $\theta_i'$ mixes "unchanged" and "slowed by $s$" by that weight. With the paper's $\alpha = 1$, $\beta = 4$:
 
 | Pair made... | $\gamma_i$ | New speed | Llama-3.1-8B pairs |
 |---|---|---|---|
@@ -151,37 +115,34 @@ r_i = \frac{L\,\theta_i}{2\pi}
 
 ![Slowdown applied to each of Llama's 64 RoPE pairs by Position Interpolation, NTK-aware scaling and YaRN, with s = 128](figures/rope_scaling_comparison.png)
 
-Position Interpolation (gray) slows every pair, blurring the fast pairs that read nearby words. NTK-aware scaling (blue) touches every pair a little. YaRN (orange) leaves the fast pairs exactly as trained.
+Position Interpolation (gray) slows every pair; NTK-aware (blue) touches every pair a little; **YaRN (orange) leaves the fast pairs exactly as trained.**
 
-**Two last details.** YaRN also multiplies attention scores by a temperature $t = (0.1 \ln s + 1)^2$ (about 2.2 for $s = 128$), which keeps the softmax from spreading too thin over millions of tokens. And the paper's $s$ = 128, 256, 512 for the 1M, 2M, 4M models is simply the target length divided by 8K.
+**Two last details.** YaRN multiplies attention scores by a temperature $t = (0.1 \ln s + 1)^2$ (~2.2 at $s = 128$) so the softmax doesn't spread too thin over millions of tokens. The paper's $s$ = 128, 256, 512 is just the target length (1M, 2M, 4M) divided by 8K.
 
 > **Connection:** Llama 3.1 already uses this same scheme internally with $s = 8$. UltraLong turns the dial up to 128–512 and retrains.
 
-### 4.2 Preparing the training data
+### 4.2 Training data and the two-stage recipe
 
-Stage 1 uses **1B tokens** of ordinary text, reweighted toward long documents (following Fu et al., 2024), joined end to end to fill each 1M-, 2M- or 4M-token sequence:
+Stage 1 uses ordinary text, reweighted toward long documents, joined end to end:
 
 ```
 [ document A ............ ] <s> [ document B ... ] <s> [ document C ................ ] <s> ...   (up to 4M tokens)
 ```
 
-Documents are separated by a plain `<s>` token (not Llama's reserved begin/end-of-text tokens), and **no cross-document mask** is used, so every token can attend to everything before it. Removing the separator hurts every benchmark (Section 6). The paper doesn't say why; a plausible reading is that it marks a boundary without telling the model to forget everything before it.
-
-### 4.3 The two-stage recipe
+Documents are separated by a plain `<s>` token, and **no cross-document mask** is used, so every token can attend to everything before it.
 
 ![The UltraLong training pipeline: continued pretraining on long sequences, then short instruction tuning](figures/two_stage_recipe.png)
 
 | | Stage 1: continued pretraining | Stage 2: instruction tuning |
 |---|---|---|
-| **Goal** | learn to use positions out to 1M–4M tokens | follow instructions and reason well again |
-| **Data** | 1B tokens of long documents | ~100K examples: general chat, math, code |
+| **Goal** | use positions out to 1M–4M | follow instructions again |
+| **Data** | 1B tokens of long documents | ~100K chat, math and code examples |
 | **Sequence length** | 1M, 2M or 4M tokens | under 8K tokens |
 | **Learning rate** | 3 × 10⁻⁵ | 5 × 10⁻⁶ |
-| **Key ingredients** | YaRN, `<s>` separators, full attention | no long-context instruction data at all |
 
-Stage 1 jumps **straight** to the target length (no 128K → 512K → 1M steps), and Stage 2 needs **no** long examples: Stage 1 does the long-context learning, Stage 2 restores the assistant behavior. A 4M-token sequence doesn't fit on one GPU, so each sequence is split across up to 16 GPUs (*context parallelism*). Total cost: about **1.25K H100 GPU-hours**.
+Stage 1 does all the long-context learning, so Stage 2 needs **no** long examples. A 4M-token sequence doesn't fit on one GPU, so each one is split across up to 16 GPUs (*context parallelism*).
 
-### 4.4 Pseudocode for the core step
+### 4.3 Pseudocode for the core step
 
 Only lines 1–6 and the temperature in line 8 differ from standard RoPE attention.
 
@@ -206,103 +167,86 @@ Inside attention, for a query at position m and a key at position n:
 Rotate(x, pos, θ′):  for each pair i, rotate (x_2i, x_2i+1) by angle pos · θ′_i   # Section 1
 ```
 
-A runnable version with the same line numbers is in [`code/yarn_rope.py`](code/yarn_rope.py). It needs only NumPy and prints three quick checks (the 29/6/29 pair split, the slowest pair pulled back to familiar angles, and attention depending only on distance):
+A runnable version with the same line numbers is in [`code/yarn_rope.py`](code/yarn_rope.py) (NumPy only). It prints three checks: the 29/6/29 split, the slowest pair pulled back to familiar angles, and attention depending only on distance.
 
 ```bash
 pip install -r requirements.txt
 python code/yarn_rope.py
 ```
 
-> **Using this yourself:** Hugging Face `transformers` supports YaRN via a model's `rope_scaling` config, e.g. `{"rope_type": "yarn", "factor": 128, "original_max_position_embeddings": 8192, "beta_fast": 4, "beta_slow": 1}` ($\beta$ and $\alpha$ here). Without Stage 1 training, though, scaling alone only gets you part of the way.
+> **Using this yourself:** Hugging Face `transformers` supports YaRN via a model's `rope_scaling` config, e.g. `{"rope_type": "yarn", "factor": 128, "original_max_position_embeddings": 8192, "beta_fast": 4, "beta_slow": 1}`. Without Stage 1 training, scaling alone only gets you part of the way.
 
 ## 5. Try it yourself
 
 ### [Open the RoPE Stretcher &rarr;](https://kennypra.github.io/ultralong-context-explained/)
 
-A one-page interactive tool that works on desktop or phone, with nothing to install. Pick a **context length** (128K to 4M) and a **method** (Plain RoPE, Position Interpolation, NTK-aware, YaRN), and see:
+A one-page tool (desktop or phone, nothing to install). Pick a **context length** (128K–4M) and a **method** (Plain RoPE, Position Interpolation, NTK-aware, YaRN), and watch two scores: how many of Llama's 64 pairs are pushed into unseen angles, and how much nearby-word detail survives. A clock view and a 64-pair bar chart show why, and three "predict first" questions guide you. The takeaway: **only YaRN keeps every angle familiar *and* the fast pairs untouched.**
 
-- **Two scores** that sum up the tradeoff: how many of Llama's 64 RoPE pairs are pushed into angles the model never saw, and how much nearby-word detail the fast pairs keep.
-- **A clock-hand view** of any single pair, using the green and red arcs from Section 2.
-- **A bar chart of all 64 pairs** showing how much each method slows each one down.
-
-The page includes three "predict first, then check" questions. The headline finding: **only YaRN keeps every angle familiar *and* leaves the fast pairs untouched.**
-
-*To run it offline, open [`docs/index.html`](docs/index.html) in any browser.*
+*Offline: open [`docs/index.html`](docs/index.html) in any browser.*
 
 ## 6. Results
 
-The paper makes three claims. For each one, here's the evidence and how strong it is.
+The paper makes three claims. Here is the evidence for each, and how strong it is.
 
 ### Claim 1: the models really use 1M–4M tokens
 
-**Needle in a Haystack** (hide a random number somewhere in a long text, ask the model to find it): UltraLong scores **100% at every length and depth**, all the way to 4M tokens. Base Llama and ProLong miss some needles even *inside* their own context limits. This is a good minimum bar, but it's also an easy test to max out: Gradient passes it too, yet does poorly on real tasks.
-
 ![RULER scores for six models at inputs up to 128K, 512K and 1M tokens](figures/results_ruler_by_length.png)
 
-**RULER** (harder synthetic tasks): base Llama falls from 88 to 61 once inputs pass 128K. The UltraLong models decline gently and score best at 512K and 1M. Notice, though, that **under 128K they are 2–4 points *worse* than base Llama**, so the extension isn't free.
-
-**Real long-document tasks** (question answering over long texts):
-
-| Model | LV-Eval (inputs up to 256K) | InfiniteBench (average) |
-|---|---|---|
-| Llama-3.1-8B-Instruct (base) | 23.3 | 24.7 |
-| Gradient-1048K | 13.5 | 28.6 |
-| ProLong-512K | 24.7 | 23.5 |
-| **UltraLong-8B-1M / 2M / 4M** | **27.0 / 28.9 / 28.1** | **32.1 / 32.5 / 30.4** |
-
-UltraLong wins here too, but two things limit how much this shows. The absolute scores are low (around 30 out of 100), so real long-document understanding is far from solved. And these benchmarks top out at 256K (LV-Eval) or average around 200K tokens (InfiniteBench), so **the 2M and 4M claims rest only on synthetic tests**.
+- **Needle in a Haystack** (find a hidden number in a long text): UltraLong is **100% at every length up to 4M**. But Gradient also passes and still does poorly on real tasks, so this is a minimum bar.
+- **RULER** (harder synthetic tasks): base Llama falls from 88 to 61; UltraLong declines gently and is best at 512K and 1M. Under 128K, though, it is **2–4 points *worse*** than base Llama.
+- **Real long documents:** UltraLong leads on LV-Eval (27–29 vs. 23–25 for the best baselines) and InfiniteBench (30–32 vs. 24–29). But scores around 30/100 mean the task is far from solved, and these benchmarks stop around 256K. **The 2M and 4M claims rest only on synthetic tests.**
 
 ### Claim 2: everyday skills are preserved
 
 ![Average general-skill score for the base model, three UltraLong models and two earlier long-context models](figures/results_general_skills.png)
 
-This is the strongest result. All three UltraLong models stay **within about one point of the base model**, while Gradient and ProLong lose 20+ points (ProLong scores just 10.4 on the HumanEval coding benchmark, versus 69.5 for base Llama). UltraLong even improves on MATH (from 47 to 51–55), probably thanks to the math-heavy Stage 2 data rather than the longer context. One caveat: Stage 2 uses a different, GPT-4o-polished instruction set than base Llama's own tuning, so part of this comparison reflects the fine-tuning data, not only the long-context recipe.
+The strongest result: all UltraLong models stay **within about one point of the base model**, while Gradient and ProLong lose 20+ points (ProLong scores 10.4 on HumanEval vs. 69.5 for base Llama). One caveat: Stage 2 uses a different, GPT-4o-polished fine-tuning set from base Llama's own, so part of this reflects the data, not only the recipe.
 
 ### Claim 3: each design choice matters
 
 ![Ablation results: removing the separator or using NTK-aware scaling lowers RULER at 1M; one-step extension beats two-step for both 1M and 2M models](figures/results_ablations.png)
 
-- **YaRN vs. NTK-aware:** the clearest effect, **+3.6 points** at 1M. NTK-aware is slightly better under 128K (86.9 vs 85.6), matching what you can see in the RoPE Stretcher: it changes how the fast pairs behave, YaRN doesn't.
-- **One step vs. two steps:** **+2.6 points** for both the 1M and 2M models, for the same 1B training tokens.
-- **Separator token:** a smaller gain of **+1.0** at 1M.
+YaRN beats NTK-aware by **+3.6** at 1M (NTK-aware is slightly better under 128K, as the RoPE Stretcher predicts). One step beats two by **+2.6**. The separator adds **+1.0**. **How strong is this?** Each variant is a single run with no error bars, so ~1-point gaps may be noise. The ablations seem to be measured before instruction tuning. And "one step wins on all benchmarks" has one exception in Table 4 (InfiniteBench, 26.8 vs. 26.3).
 
-**How strong is this evidence?** Each variant is a single training run with no error bars, so a 1-point difference (the separator) could partly be noise. The ablation models also appear to be measured *before* instruction tuning: their names drop "Instruct" and their scores differ from Table 1 (for example, InfiniteBench 26.3 vs 32.1). And the paper's statement that one step wins "across all benchmarks" has one exception in its own Table 4: the two-step 1M model scores slightly higher on InfiniteBench (26.8 vs 26.3).
+**Bottom line:** strong support for "much better long context, everyday skills intact, cheap"; weaker support for "works at 2M–4M."
 
-**Bottom line:** the evidence clearly supports "much better long context than base Llama, at almost no cost to everyday skills, for little compute." It supports "works at 2M–4M" mainly through synthetic retrieval tests.
+## 7. Critique and where it leads
 
-## 7. Critique and open questions
-
-**What the paper gets right.** A simple, cheap, reproducible recipe (1B tokens, about 1.25K GPU-hours, public weights) that clearly beats earlier open long-context models *without* wrecking everyday skills, plus ablations that test its main choices one at a time.
-
-**Where it falls short, and what you could do about it:**
+**What it gets right:** a simple, cheap, reproducible recipe with public weights that beats earlier open models without wrecking everyday skills, and ablations that test each choice.
 
 | Issue | Why it matters | What you could do |
 |---|---|---|
-| **Short context gets a little worse.** RULER under 128K drops 2–4 points, and the drop grows with the target length (1M: −1.7, 4M: −4.1). | You pay for context you may never use. | Pick the *smallest* length you need. The 1M model is the best all-rounder; 4M is slightly worse everywhere. |
-| **Running it is the real bottleneck.** Training is cheap, but at inference, the stored keys and values for one 4M-token prompt take about **512 GB** in Llama-3.1-8B (128 KB per token), and attention cost grows with the square of the length. | The paper never discusses inference cost; a 4M context is out of reach on ordinary hardware. | Pair the model with KV-cache compression or quantization, or use retrieval when only a few passages matter. |
-| **One design choice is never tested.** Attention is allowed to cross document boundaries during training (no mask), unlike ProLong. The ablation removes the separator but never compares *masked* vs. *unmasked* attention. | We can't tell whether full attention helps, hurts, or doesn't matter. | Run that missing ablation (see Section 8). |
-| **2M and 4M are only checked on synthetic tests.** The real-document benchmarks stop at about 256K. | "Works at 4M" mostly means "can find a hidden number at 4M." | Evaluate on real tasks past 1M tokens (long codebases, book series, multi-hour transcripts). |
-| **Some reporting doesn't line up.** Instruction tuning is described as ~100K short examples in ~30 minutes, but the appendix table lists "1B tokens." One-step training is said to win on "all benchmarks," but Table 4 has an exception. Every result is a single run. | Small but real reproducibility gaps. | Treat the 1-point differences as suggestive, not settled. |
-| **Narrow scope.** One model family at one size (Llama, 8B); no preference tuning or RL; no safety alignment, which the authors acknowledge. | We don't know if the recipe transfers, or how safe the models are. | The recipe is cheap enough for an academic lab to try on another open model (e.g., Qwen or Mistral). |
+| **Short context dips** 1.7 (1M model) to 4.1 points (4M model) on RULER under 128K | You pay for context you may not use | Pick the smallest length you need; the 1M model is the best all-rounder |
+| **Inference memory:** one 4M-token prompt needs ~**512 GB** of stored keys/values in Llama-3.1-8B (128 KB per token), and attention cost grows with length² | The paper never discusses it; 4M is out of reach on normal hardware | Add KV-cache compression or quantization, or use retrieval when only a few passages matter |
+| **Untested choice:** no cross-document mask, but the ablation never compares masked vs. unmasked | We can't tell if full attention helps or hurts | Run that ablation (Section 8) |
+| **2M–4M only checked synthetically** | "Works at 4M" mostly means "finds a hidden number at 4M" | Test on real inputs past 1M (codebases, book series, long transcripts) |
+| **Reporting gaps:** instruction tuning is "~100K examples, ~30 min" in the text but "1B tokens" in the appendix; single runs | Harder to reproduce | Treat ~1-point gaps as suggestive |
+| **Narrow scope:** one model (Llama 8B); no RL or safety tuning (acknowledged) | Unknown if it transfers or is safe | It's cheap enough to try on another open model |
 
-**Open question worth thinking about:** for most real tasks, is a 4M-token context actually better than retrieving the few relevant passages and using a short context? The paper doesn't compare against retrieval, even though some of the same authors studied that tradeoff in ChatQA 2 (Xu et al., 2024).
+**Open question:** for most tasks, does a 4M context beat retrieving a few relevant passages? The paper doesn't compare against retrieval.
+
+### Since the preprint (April 2025)
+
+The paper first appeared on arXiv in April 2025 and was published at ACL 2026. Since then:
+- **The weights are public** on Hugging Face as **Nemotron-UltraLong** ([collection](https://huggingface.co/collections/nvidia/nemotron-ultralong)), so you can test the claims yourself.
+- **A different route to long context:** Meta's **Llama 4 Scout** (April 2025) advertises a **10M**-token context using "iRoPE". Instead of stretching RoPE, it drops positional encoding entirely from every fourth attention layer, and limits the other layers to 8K-token chunks ([Hugging Face write-up](https://huggingface.co/blog/llama4-release)). UltraLong *rescales* positions; Scout *removes* them from some layers. Which approach scales better is an open question.
 
 ## 8. A question to think about
 
-> During Stage 1, UltraLong joins unrelated documents into one long sequence and lets every token attend across document boundaries, with no mask (Section 4.2).
+> During Stage 1, UltraLong joins unrelated documents and lets every token attend across document boundaries, with no mask (Section 4.2).
 >
-> **Predict one way this could *hurt* the model when you use it, and describe a quick experiment to check.**
+> **Predict one way this could *hurt* the model in use, and describe a quick experiment to check.**
 
-*Hint: when the model learns to predict the words of document B, what is it allowed to look at?*
+*Hint: when the model learns to predict document B, what is it allowed to look at?*
 
 <details>
 <summary><strong>Show a possible answer</strong></summary>
 
-**A likely failure: mixing up sources.** While predicting document B, the model can attend to unrelated document A, so training rewards it for treating *anything earlier in the context* as possibly relevant. At inference this could show up when a prompt holds many documents that don't belong together, like retrieved passages, a long chat that switches topics, or several contracts. The model might blend facts across documents, or get distracted by earlier text that should be ignored.
+**Likely failure: mixing up sources.** While predicting document B, the model can attend to unrelated document A, so training rewards treating *anything earlier* as possibly relevant. In use, with many unrelated documents in one prompt (retrieved passages, a long chat that switches topics, several contracts), it might blend facts across documents or be distracted by text it should ignore.
 
-**Why the authors might still choose it:** the same freedom gives the model a lot of practice looking far back, which is exactly the long-range skill the recipe is trying to teach. The `<s>` separator may be enough to signal "new document" without blocking that practice. The paper only shows that the *separator* helps, not that removing the mask helps.
+**Why the authors might still choose it:** the same freedom gives the model lots of practice looking far back, which is the skill being trained, and the `<s>` separator may be enough to mark boundaries. The paper only shows the *separator* helps, not that dropping the mask does.
 
-**A quick experiment:** train two models that are identical except for the mask (with vs. without cross-document masking), then test both on multi-document question answering where some distractor documents contain *conflicting* facts. Measure accuracy, and how often the answer comes from the wrong document. If the unmasked model confuses sources more but retrieves better over long distances, that's a real tradeoff to weigh.
+**Experiment:** train two models identical except for the mask, then test both on multi-document QA where distractor documents hold *conflicting* facts. Measure accuracy and how often the answer comes from the wrong document.
 
 </details>
 
@@ -311,15 +255,24 @@ This is the strongest result. All three UltraLong models stay **within about one
 | Path | What's there |
 |---|---|
 | `README.md` | This guide; read top to bottom |
-| `code/yarn_rope.py` | Runnable, commented YaRN RoPE attention (matches Section 4.4) |
-| `code/make_*_figure.py` | Scripts that draw every figure in `figures/` |
-| `requirements.txt` | Python packages needed: NumPy and Matplotlib |
-| `docs/index.html` | The interactive RoPE Stretcher, served by GitHub Pages |
+| `code/yarn_rope.py` | Runnable, commented YaRN RoPE attention (matches Section 4.3) |
+| `code/make_*_figure*.py` | Scripts that draw every figure in `figures/` |
+| `requirements.txt` | NumPy and Matplotlib |
+| `docs/index.html` | The interactive RoPE Stretcher (GitHub Pages) |
 | `figures/` | Diagrams and charts used in this README |
 
 ## 10. References
 
-> **Planned:** Full citation of the paper, plus 1–2 extra references, each with one sentence on why it's useful.
+**The paper**
+
+Chejian Xu, Wei Ping, Peng Xu, Zihan Liu, Boxin Wang, Mohammad Shoeybi, Bo Li, and Bryan Catanzaro. 2026. **From 128K to 4M: Efficient Training of Ultra-Long Context Large Language Models.** In *Findings of the Association for Computational Linguistics: ACL 2026*, pages 13122–13133. [ACL Anthology](https://aclanthology.org/2026.findings-acl.640/) · Preprint: [arXiv:2504.06214](https://arxiv.org/abs/2504.06214) (April 2025) · [Project page](https://research.nvidia.com/labs/adlr/ultralong)
+
+**Further reading**
+
+- **Peng, Quesnelle, Fan, and Shippole (2023). *YaRN: Efficient Context Window Extension of Large Language Models.*** [arXiv:2309.00071](https://arxiv.org/abs/2309.00071). *Why it's useful:* the original YaRN paper, which derives the per-pair ramp and the attention temperature used in Section 4.
+- **Su et al. (2024). *RoFormer: Enhanced Transformer with Rotary Position Embedding.*** [arXiv:2104.09864](https://arxiv.org/abs/2104.09864). *Why it's useful:* the original RoPE paper, with the proof that rotated dot products depend only on relative position.
+- **EleutherAI (2021). *Rotary Embeddings: A Relative Revolution.*** [Blog post](https://blog.eleuther.ai/rotary-embeddings/). *Why it's useful:* an intuitive, visual walkthrough of RoPE with code; a good bridge between class notes and Section 1.
+- **Hsieh et al. (2024). *RULER: What's the Real Context Size of Your Long-Context Language Models?*** [arXiv:2404.06654](https://arxiv.org/abs/2404.06654). *Why it's useful:* explains why "find the needle" tests overstate long-context ability, which matters for reading Section 6.
 
 ---
 
