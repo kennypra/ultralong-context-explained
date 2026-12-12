@@ -2,7 +2,7 @@
 
 Learn how UltraLong-8B extends LLM context from 128K to 4M tokens, with an interactive RoPE/YaRN explorer.
 
-**Quick links:** [Interactive explorer](#) *(coming soon)* · [Video presentation](#) *(coming soon)* · [Paper](https://aclanthology.org/2026.findings-acl.640/)
+**Quick links:** [Interactive explorer](https://kennypra.github.io/ultralong-context-explained/) · [Video presentation](#) *(coming soon)* · [Paper](https://aclanthology.org/2026.findings-acl.640/)
 
 > **Planned (TL;DR):** 3 bullets a reader can take away in 30 seconds: what changed, how it works, why it matters.
 
@@ -217,7 +217,17 @@ python code/yarn_rope.py
 
 ## 5. Try it yourself
 
-> **Planned:** Link to the interactive explorer on GitHub Pages, with 2–3 guided things to try and what to notice.
+### [Open the RoPE Stretcher &rarr;](https://kennypra.github.io/ultralong-context-explained/)
+
+A one-page interactive tool that works on desktop or phone, with nothing to install. Pick a **context length** (128K to 4M) and a **method** (Plain RoPE, Position Interpolation, NTK-aware, YaRN), and see:
+
+- **Two scores** that sum up the tradeoff: how many of Llama's 64 RoPE pairs are pushed into angles the model never saw, and how much nearby-word detail the fast pairs keep.
+- **A clock-hand view** of any single pair, using the green and red arcs from Section 2.
+- **A bar chart of all 64 pairs** showing how much each method slows each one down.
+
+The page includes three "predict first, then check" questions. The headline finding: **only YaRN keeps every angle familiar *and* leaves the fast pairs untouched.**
+
+*To run it offline, open [`docs/index.html`](docs/index.html) in any browser.*
 
 ## 6. Results
 
@@ -239,7 +249,7 @@ python code/yarn_rope.py
 | `code/yarn_rope.py` | Runnable, commented YaRN RoPE attention (matches Section 4.4) |
 | `code/make_*_figure.py` | Scripts that draw every figure in `figures/` |
 | `requirements.txt` | Python packages needed: NumPy and Matplotlib |
-| `docs/` | The interactive explorer, served by GitHub Pages *(coming soon)* |
+| `docs/index.html` | The interactive RoPE Stretcher, served by GitHub Pages |
 | `figures/` | Diagrams and charts used in this README |
 
 ## 10. References
