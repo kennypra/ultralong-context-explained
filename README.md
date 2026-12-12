@@ -272,11 +272,39 @@ This is the strongest result. All three UltraLong models stay **within about one
 
 ## 7. Critique and open questions
 
-> **Planned:** Short-context tradeoff, untested design choices, how far the 4M claim really goes, inference memory cost, and limits the authors acknowledge.
+**What the paper gets right.** A simple, cheap, reproducible recipe (1B tokens, about 1.25K GPU-hours, public weights) that clearly beats earlier open long-context models *without* wrecking everyday skills, plus ablations that test its main choices one at a time.
+
+**Where it falls short, and what you could do about it:**
+
+| Issue | Why it matters | What you could do |
+|---|---|---|
+| **Short context gets a little worse.** RULER under 128K drops 2–4 points, and the drop grows with the target length (1M: −1.7, 4M: −4.1). | You pay for context you may never use. | Pick the *smallest* length you need. The 1M model is the best all-rounder; 4M is slightly worse everywhere. |
+| **Running it is the real bottleneck.** Training is cheap, but at inference, the stored keys and values for one 4M-token prompt take about **512 GB** in Llama-3.1-8B (128 KB per token), and attention cost grows with the square of the length. | The paper never discusses inference cost; a 4M context is out of reach on ordinary hardware. | Pair the model with KV-cache compression or quantization, or use retrieval when only a few passages matter. |
+| **One design choice is never tested.** Attention is allowed to cross document boundaries during training (no mask), unlike ProLong. The ablation removes the separator but never compares *masked* vs. *unmasked* attention. | We can't tell whether full attention helps, hurts, or doesn't matter. | Run that missing ablation (see Section 8). |
+| **2M and 4M are only checked on synthetic tests.** The real-document benchmarks stop at about 256K. | "Works at 4M" mostly means "can find a hidden number at 4M." | Evaluate on real tasks past 1M tokens (long codebases, book series, multi-hour transcripts). |
+| **Some reporting doesn't line up.** Instruction tuning is described as ~100K short examples in ~30 minutes, but the appendix table lists "1B tokens." One-step training is said to win on "all benchmarks," but Table 4 has an exception. Every result is a single run. | Small but real reproducibility gaps. | Treat the 1-point differences as suggestive, not settled. |
+| **Narrow scope.** One model family at one size (Llama, 8B); no preference tuning or RL; no safety alignment, which the authors acknowledge. | We don't know if the recipe transfers, or how safe the models are. | The recipe is cheap enough for an academic lab to try on another open model (e.g., Qwen or Mistral). |
+
+**Open question worth thinking about:** for most real tasks, is a 4M-token context actually better than retrieving the few relevant passages and using a short context? The paper doesn't compare against retrieval, even though some of the same authors studied that tradeoff in ChatQA 2 (Xu et al., 2024).
 
 ## 8. A question to think about
 
-> **Planned:** One reasoning question (not recall), with the answer in a collapsible section so readers can think first.
+> During Stage 1, UltraLong joins unrelated documents into one long sequence and lets every token attend across document boundaries, with no mask (Section 4.2).
+>
+> **Predict one way this could *hurt* the model when you use it, and describe a quick experiment to check.**
+
+*Hint: when the model learns to predict the words of document B, what is it allowed to look at?*
+
+<details>
+<summary><strong>Show a possible answer</strong></summary>
+
+**A likely failure: mixing up sources.** While predicting document B, the model can attend to unrelated document A, so training rewards it for treating *anything earlier in the context* as possibly relevant. At inference this could show up when a prompt holds many documents that don't belong together, like retrieved passages, a long chat that switches topics, or several contracts. The model might blend facts across documents, or get distracted by earlier text that should be ignored.
+
+**Why the authors might still choose it:** the same freedom gives the model a lot of practice looking far back, which is exactly the long-range skill the recipe is trying to teach. The `<s>` separator may be enough to signal "new document" without blocking that practice. The paper only shows that the *separator* helps, not that removing the mask helps.
+
+**A quick experiment:** train two models that are identical except for the mask (with vs. without cross-document masking), then test both on multi-document question answering where some distractor documents contain *conflicting* facts. Measure accuracy, and how often the answer comes from the wrong document. If the unmasked model confuses sources more but retrieves better over long distances, that's a real tradeoff to weigh.
+
+</details>
 
 ## 9. What's in this repo
 
