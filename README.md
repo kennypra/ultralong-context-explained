@@ -231,7 +231,44 @@ The page includes three "predict first, then check" questions. The headline find
 
 ## 6. Results
 
-> **Planned:** 3–4 charts built from the paper's tables, each with a one-line takeaway: long-context benchmarks, standard benchmarks, and the two ablations (separator and YaRN vs NTK; one-step vs multi-step).
+The paper makes three claims. For each one, here's the evidence and how strong it is.
+
+### Claim 1: the models really use 1M–4M tokens
+
+**Needle in a Haystack** (hide a random number somewhere in a long text, ask the model to find it): UltraLong scores **100% at every length and depth**, all the way to 4M tokens. Base Llama and ProLong miss some needles even *inside* their own context limits. This is a good minimum bar, but it's also an easy test to max out: Gradient passes it too, yet does poorly on real tasks.
+
+![RULER scores for six models at inputs up to 128K, 512K and 1M tokens](figures/results_ruler_by_length.png)
+
+**RULER** (harder synthetic tasks): base Llama falls from 88 to 61 once inputs pass 128K. The UltraLong models decline gently and score best at 512K and 1M. Notice, though, that **under 128K they are 2–4 points *worse* than base Llama**, so the extension isn't free.
+
+**Real long-document tasks** (question answering over long texts):
+
+| Model | LV-Eval (inputs up to 256K) | InfiniteBench (average) |
+|---|---|---|
+| Llama-3.1-8B-Instruct (base) | 23.3 | 24.7 |
+| Gradient-1048K | 13.5 | 28.6 |
+| ProLong-512K | 24.7 | 23.5 |
+| **UltraLong-8B-1M / 2M / 4M** | **27.0 / 28.9 / 28.1** | **32.1 / 32.5 / 30.4** |
+
+UltraLong wins here too, but two things limit how much this shows. The absolute scores are low (around 30 out of 100), so real long-document understanding is far from solved. And these benchmarks top out at 256K (LV-Eval) or average around 200K tokens (InfiniteBench), so **the 2M and 4M claims rest only on synthetic tests**.
+
+### Claim 2: everyday skills are preserved
+
+![Average general-skill score for the base model, three UltraLong models and two earlier long-context models](figures/results_general_skills.png)
+
+This is the strongest result. All three UltraLong models stay **within about one point of the base model**, while Gradient and ProLong lose 20+ points (ProLong scores just 10.4 on the HumanEval coding benchmark, versus 69.5 for base Llama). UltraLong even improves on MATH (from 47 to 51–55), probably thanks to the math-heavy Stage 2 data rather than the longer context. One caveat: Stage 2 uses a different, GPT-4o-polished instruction set than base Llama's own tuning, so part of this comparison reflects the fine-tuning data, not only the long-context recipe.
+
+### Claim 3: each design choice matters
+
+![Ablation results: removing the separator or using NTK-aware scaling lowers RULER at 1M; one-step extension beats two-step for both 1M and 2M models](figures/results_ablations.png)
+
+- **YaRN vs. NTK-aware:** the clearest effect, **+3.6 points** at 1M. NTK-aware is slightly better under 128K (86.9 vs 85.6), matching what you can see in the RoPE Stretcher: it changes how the fast pairs behave, YaRN doesn't.
+- **One step vs. two steps:** **+2.6 points** for both the 1M and 2M models, for the same 1B training tokens.
+- **Separator token:** a smaller gain of **+1.0** at 1M.
+
+**How strong is this evidence?** Each variant is a single training run with no error bars, so a 1-point difference (the separator) could partly be noise. The ablation models also appear to be measured *before* instruction tuning: their names drop "Instruct" and their scores differ from Table 1 (for example, InfiniteBench 26.3 vs 32.1). And the paper's statement that one step wins "across all benchmarks" has one exception in its own Table 4: the two-step 1M model scores slightly higher on InfiniteBench (26.8 vs 26.3).
+
+**Bottom line:** the evidence clearly supports "much better long context than base Llama, at almost no cost to everyday skills, for little compute." It supports "works at 2M–4M" mainly through synthetic retrieval tests.
 
 ## 7. Critique and open questions
 
