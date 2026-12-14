@@ -2,7 +2,7 @@
 
 A standalone guide to *From 128K to 4M: Efficient Training of Ultra-Long Context Large Language Models* (Xu et al., Findings of ACL 2026), written for readers who know the transformer basics.
 
-**Quick links:** [Interactive explorer](https://kennypra.github.io/ultralong-context-explained/) · [Video presentation](#) *(coming soon)* · [Paper](https://aclanthology.org/2026.findings-acl.640/)
+**Quick links:** [Interactive explorer](https://kennypra.github.io/ultralong-context-explained/) · [Video presentation](https://youtu.be/BOEFt1eXlOc) · [Paper](https://aclanthology.org/2026.findings-acl.640/)
 
 > **TL;DR**
 > - **What changed:** an 8B Llama model goes from a 128K to a **1M, 2M or 4M-token** context with only ~1B training tokens and ~1.25K GPU-hours, without changing the architecture.
@@ -276,4 +276,4 @@ Chejian Xu, Wei Ping, Peng Xu, Zihan Liu, Boxin Wang, Mohammad Shoeybi, Bo Li, a
 
 ---
 
-**Video presentation:** *(link coming soon)*
+**Video presentation:** [Watch on YouTube](https://youtu.be/BOEFt1eXlOc) (about 15 minutes)
